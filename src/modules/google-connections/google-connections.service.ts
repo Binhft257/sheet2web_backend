@@ -188,8 +188,20 @@ export class GoogleConnectionsService {
       );
     return connection;
   }
-  async client(access: GoogleAccess) {
+  async requestClient(access: GoogleAccess) {
     const active = await this.findActive(access);
+    return {
+      client: await this.clientForConnection(access, active),
+      account: `oauth:${active.googleSubject}`,
+    };
+  }
+  async client(access: GoogleAccess) {
+    return this.clientForConnection(access, await this.findActive(access));
+  }
+  private async clientForConnection(
+    access: GoogleAccess,
+    active: GoogleConnection,
+  ) {
     const version = active.updatedAt.toISOString();
     const cached = this.clients.get(access.connectionId);
     if (cached?.version === version) {

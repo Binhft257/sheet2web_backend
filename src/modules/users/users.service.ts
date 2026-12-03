@@ -1,10 +1,12 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { UserResponseDto } from './dto/user-response.dto';
 import { IsNull, Repository } from 'typeorm';
 import { User } from './entities/user.entity';
 import { InjectRepository } from '@nestjs/typeorm/dist/common/typeorm.decorators';
@@ -19,9 +21,12 @@ import { UserStatusEnum } from '../../common/enums/database.enums';
 import { v4 as uuidv4 } from 'uuid';
 import dayjs from 'dayjs';
 import { MailerService } from '@nestjs-modules/mailer';
+import { ISendMailOptions } from '@nestjs-modules/mailer';
 
 @Injectable()
 export class UsersService {
+  private readonly logger = new Logger(UsersService.name);
+
   constructor(
     @InjectRepository(User)
     private readonly usersRepository: Repository<User>,
@@ -32,7 +37,7 @@ export class UsersService {
     return await this.usersRepository.findOneBy({ email });
   }
 
-  async create(createUserDto: CreateUserDto) {
+  async create(createUserDto: CreateUserDto): Promise<UserResponseDto> {
     const hashedPassword = await hashPassword(createUserDto.passwordHash);
     createUserDto.passwordHash = hashedPassword;
 
@@ -40,11 +45,12 @@ export class UsersService {
       throw new BadRequestException('Email đã tồn tại');
     }
     const user = this.usersRepository.create(createUserDto);
-    return this.usersRepository.save(user);
+    return this.toUserResponse(await this.usersRepository.save(user));
   }
 
-  findAll() {
-    return this.usersRepository.find();
+  async findAll(): Promise<UserResponseDto[]> {
+    const users = await this.usersRepository.find();
+    return users.map((user) => this.toUserResponse(user));
   }
 
   async findOneByEmail(email: string) {
@@ -59,8 +65,9 @@ export class UsersService {
     });
   }
 
-  findOne(id: string) {
-    return this.usersRepository.findOneBy({ id });
+  async findOne(id: string): Promise<UserResponseDto | null> {
+    const user = await this.usersRepository.findOneBy({ id });
+    return user ? this.toUserResponse(user) : null;
   }
 
   async findProfile(userId: string) {
@@ -75,7 +82,10 @@ export class UsersService {
     return this.toProfileResponse(user);
   }
 
-  async update(id: string, updateUserDto: UpdateUserDto) {
+  async update(
+    id: string,
+    updateUserDto: UpdateUserDto,
+  ): Promise<UserResponseDto | null> {
     const changes = { ...updateUserDto };
     if (!Object.keys(changes).length) {
       const user = await this.usersRepository.findOneBy({
@@ -83,7 +93,7 @@ export class UsersService {
         deletedAt: IsNull(),
       });
       if (!user) throw new NotFoundException('Không tìm thấy user');
-      return user;
+      return this.toUserResponse(user);
     }
     if (changes.passwordHash !== undefined) {
       if (
@@ -100,10 +110,14 @@ export class UsersService {
       changes,
     );
     if (!result.affected) throw new NotFoundException('Không tìm thấy user');
-    return this.usersRepository.findOneBy({ id, deletedAt: IsNull() });
+    const user = await this.usersRepository.findOneBy({
+      id,
+      deletedAt: IsNull(),
+    });
+    return user ? this.toUserResponse(user) : null;
   }
 
-  async remove(id: string) {
+  async remove(id: string): Promise<UserResponseDto> {
     const user = await this.usersRepository.findOneBy({ id });
 
     if (!user) {
@@ -111,7 +125,7 @@ export class UsersService {
     }
 
     user.deletedAt = new Date();
-    return await this.usersRepository.save(user);
+    return this.toUserResponse(await this.usersRepository.save(user));
   }
 
   async handleRegister(registerDto: CreateAuthDto) {
@@ -133,7 +147,7 @@ export class UsersService {
     });
 
     const savedUser = await this.usersRepository.save(user);
-    this.mailerService.sendMail({
+    this.sendAccountEmail({
       to: savedUser.email,
       subject: 'Activate your account',
       template: 'register.hbs',
@@ -211,7 +225,7 @@ export class UsersService {
 
     await this.usersRepository.save(user);
 
-    this.mailerService.sendMail({
+    this.sendAccountEmail({
       to: user.email,
       subject: 'Activate your account',
       template: 'register.hbs',
@@ -246,7 +260,7 @@ export class UsersService {
 
     await this.usersRepository.save(user);
 
-    this.mailerService.sendMail({
+    this.sendAccountEmail({
       to: user.email,
       subject: 'Reset your password',
       template: 'forgot-password.hbs',
@@ -301,7 +315,20 @@ export class UsersService {
     };
   }
 
-  private toProfileResponse(user: User) {
+  private sendAccountEmail(options: ISendMailOptions): void {
+    void this.mailerService.sendMail(options).catch(() => {
+      this.logger.error('Account email could not be sent.');
+    });
+  }
+
+  private toUserResponse(user: User): UserResponseDto {
+    return {
+      ...this.toProfileResponse(user),
+      deletedAt: user.deletedAt ?? null,
+    };
+  }
+
+  private toProfileResponse(user: User): UserResponseDto {
     return {
       id: user.id,
       email: user.email,

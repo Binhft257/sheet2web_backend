@@ -28,6 +28,10 @@ import {
   type SourceTextWrite,
 } from '../../google-sheets/google-sheets.writer';
 import { googleErrorStatus } from '../../google-sheets/google-sheets-request.executor';
+import {
+  GoogleQuotaException,
+  GoogleWriteQuotaException,
+} from '../../google-sheets/google-sheets-quota.service';
 import { SourceOperationLock } from '../../google-sheets/source-operation-lock';
 import {
   ChangeStatusEnum,
@@ -35,7 +39,7 @@ import {
   ViewStatusEnum,
 } from '../../common/enums/database.enums';
 import { SubmitCellChangesDto } from './dto/submit-cell-changes.dto';
-import { ViewsService } from '../views/views.service';
+import { ViewSyncScheduler } from '../views/view-sync.scheduler';
 
 const digest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -58,8 +62,8 @@ export class CellChangeLogsService {
     private readonly sheets: GoogleSheetsService,
     private readonly writer: GoogleSheetsWriter,
     private readonly locks: SourceOperationLock,
-    private readonly views: ViewsService,
     private readonly config: ConfigService,
+    private readonly scheduler: ViewSyncScheduler,
   ) {}
 
   /** Queue timestamps and changed_at must use the same clock across workers. */
@@ -501,7 +505,7 @@ export class CellChangeLogsService {
     }
     for (const page of affected) {
       try {
-        await this.views.publish(page.ownerId, page.id, 'background');
+        await this.scheduler.refreshAfterWrite(page);
       } catch {
         /* Existing background synchronization retries snapshot capture. */
       }
@@ -516,6 +520,20 @@ export class CellChangeLogsService {
     });
     if (!logs.length) return;
     const first = logs[0];
+    if (error instanceof GoogleQuotaException && error.local) {
+      const now = await this.databaseNow();
+      for (const log of logs)
+        log.metadataJson = {
+          ...log.metadataJson,
+          nextAttemptAt:
+            now + error.retryAfterMs + Math.floor(Math.random() * 500),
+          ...(error instanceof GoogleWriteQuotaException
+            ? { writeUncertain: false }
+            : {}),
+        };
+      await this.database.manager.save(CellChangeLog, logs);
+      return;
+    }
     const code =
       error instanceof HttpException
         ? error.getStatus()
@@ -527,8 +545,16 @@ export class CellChangeLogsService {
         log.metadataJson = {
           ...log.metadataJson,
           attempts,
-          nextAttemptAt: now + Math.min(60000, 2000 * 2 ** attempts),
-          ...(code === 429 ? { writeUncertain: false } : {}),
+          nextAttemptAt:
+            now +
+            Math.max(
+              error instanceof GoogleQuotaException ? error.retryAfterMs : 0,
+              Math.min(60000, 2000 * 2 ** attempts),
+            ) +
+            Math.floor(Math.random() * 500),
+          ...(error instanceof GoogleWriteQuotaException
+            ? { writeUncertain: false }
+            : {}),
         };
       await this.database.manager.save(CellChangeLog, logs);
     } else {

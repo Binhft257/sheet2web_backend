@@ -23,39 +23,41 @@ export class GoogleSheetsWriter {
     spreadsheetId: string,
     cells: SourceTextWrite[],
   ) {
-    const client = await this.connections.client(access);
+    const { client, account } = await this.connections.requestClient(access);
     // Explicit values preserve numbers and prevent text beginning with '=' becoming formulas.
-    await this.requests.runWrite(() =>
-      client.spreadsheets.batchUpdate(
-        {
-          spreadsheetId,
-          requestBody: {
-            requests: cells.map((cell) => ({
-              updateCells: {
-                start: {
-                  sheetId: cell.sheetId,
-                  rowIndex: cell.row,
-                  columnIndex: cell.column,
-                },
-                rows: [
-                  {
-                    values: [
-                      {
-                        userEnteredValue:
-                          typeof cell.value === 'number'
-                            ? { numberValue: cell.value }
-                            : { stringValue: cell.value },
-                      },
-                    ],
+    await this.requests.runWrite(
+      () =>
+        client.spreadsheets.batchUpdate(
+          {
+            spreadsheetId,
+            requestBody: {
+              requests: cells.map((cell) => ({
+                updateCells: {
+                  start: {
+                    sheetId: cell.sheetId,
+                    rowIndex: cell.row,
+                    columnIndex: cell.column,
                   },
-                ],
-                fields: 'userEnteredValue',
-              },
-            })),
+                  rows: [
+                    {
+                      values: [
+                        {
+                          userEnteredValue:
+                            typeof cell.value === 'number'
+                              ? { numberValue: cell.value }
+                              : { stringValue: cell.value },
+                        },
+                      ],
+                    },
+                  ],
+                  fields: 'userEnteredValue',
+                },
+              })),
+            },
           },
-        },
-        { timeout: 10000, retry: false },
-      ),
+          { timeout: 10000, retry: false },
+        ),
+      { account, priority: 'interactive' },
     );
   }
 }

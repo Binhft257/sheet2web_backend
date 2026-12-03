@@ -8,6 +8,7 @@ Sheet2Web is a NestJS backend API for turning public Google Sheets into publisha
 - [Tech Stack](#tech-stack)
 - [Current Features](#current-features)
 - [System Flow](#system-flow)
+- [Google Sheets Request Budgets](#google-sheets-request-budgets)
 - [Getting Started](#getting-started)
 - [Environment Variables](#environment-variables)
 - [Running The Project](#running-the-project)
@@ -92,7 +93,52 @@ This project is a backend API built with NestJS and TypeScript. It lets authenti
 8. The server stores the published data as a current `ViewSnapshot`.
 9. A published view can be opened through `/api/v/:slug`.
 10. Private views require ownership, explicit permission, or a valid `shareToken` query parameter.
-11. Published views are automatically republished on a short interval by `ViewsService`.
+11. `ViewSyncScheduler` refreshes published views with active viewer sessions, normally every 60 seconds. Preview, explicit publishing and refreshing snapshots after writes do not require an active viewer.
+
+## Google Sheets Request Budgets
+
+Google Sheets API documents separate read/write quotas of **300 requests per minute per project**, and **60 requests per minute per user per project**. Check the actual limits of your Google Cloud project before changing configuration: https://developers.google.com/workspace/sheets/api/limits.
+
+Sheet2Web uses conservative, configurable rolling 60-second budgets:
+
+| Budget | Read/minute | Write/minute |
+| --- | ---: | ---: |
+| Entire configured Google project | 250 | 250 |
+| Each OAuth Google account | 50 | 50 |
+
+The account key is Google's stable subject identifier, not the Sheet2Web user, connection ID, spreadsheet or view. Multiple connections to the same Google account share its budget. Public API-key reads use one shared account bucket. API-key and OAuth requests share the project budget; the deployment assumes their credentials belong to the same Google Cloud project.
+
+Both budgets are checked and consumed synchronously together, immediately before dispatch. A failed admission spends neither budget. Every dispatched retry consumes another request. Read and write budgets are independent. Background synchronization can consume at most 80% of each budget, reserving capacity for previews, publishing, editing and write reconciliation. Requests waiting for execution favor interactive operations; already-running operations are not interrupted. At most two Google requests execute concurrently.
+
+Configuration: `SHEET2WEB_GOOGLE_PROJECT_READ_RPM`, `SHEET2WEB_GOOGLE_PROJECT_WRITE_RPM`, `SHEET2WEB_GOOGLE_ACCOUNT_READ_RPM`, `SHEET2WEB_GOOGLE_ACCOUNT_WRITE_RPM`. Defaults are 250/250/50/50; configured values must be positive integers and cannot exceed 300 per project or 60 per account. These are application budgets, not additional Google quota.
+
+### What consumes a request?
+
+- A normal view refresh reads spreadsheet metadata once and grid data once: **two read requests per view**, even if its data is unchanged. Views are not yet grouped into multi-range reads.
+- Preview and edit-context checks also read Google and share these budgets. Refreshing the source tab list reads metadata.
+- A write uses a single `spreadsheets.batchUpdate` with updates for the edited cells; pre-write checks and subsequent snapshot refreshes consume additional read requests.
+- Reading an already-published snapshot, conditional GETs and presence heartbeats access the Backend/DB, not Google. A returning first viewer may schedule a single stale-view refresh; each heartbeat does not trigger a Google read.
+- Snapshot hashing prevents unchanged snapshots from being inserted; it does not avoid the preceding Google reads.
+
+### Backoff, pending writes and errors
+
+Google `429` and quota-related `403` responses use exponential backoff with jitter. Reads have bounded automatic retries. Writes are never blindly repeated after a timeout: persisted `writeUncertain` / `expectedRevision` metadata is reconciled against Google first. Accepted changes stay in `cell_change_logs` across restarts; the worker resumes pending batches when enabled. Old batches still require review after the existing 15-minute safety timeout.
+
+Local budget exhaustion defers queued writes without spending their upstream retry allowance. A quota error while checking an uncertain write must not clear its uncertainty marker. Direct operations display: **“Đang có nhiều yêu cầu. Vui lòng thử lại.”** Accepted queued writes remain pending instead of asking the user to submit a duplicate batch.
+
+### Three independent intervals
+
+| Mechanism | Interval | Purpose |
+| --- | --- | --- |
+| Browser snapshot polling | 10 / 30 / 60 / 120 seconds, when enabled | Read the published snapshot; use ETag/304 when unchanged |
+| Viewer presence heartbeat | 30 seconds | Renew a viewer session; expires after about 90 seconds |
+| Backend Google synchronization | Normally 60 seconds per active view | Read Google and capture changed data/layout |
+
+Hidden browser tabs pause snapshot polling and heartbeats. Returning tabs renew presence and fetch the snapshot immediately. With no live sessions, scheduled reads pause. The next first viewer can trigger a stale snapshot refresh while the stored snapshot is displayed. After a successful write, snapshot refresh is attempted even without viewers. Presence counts browser sessions, not verified unique people; counts can take up to the session timeout to settle after an abrupt disconnect.
+
+### Deployment scope
+
+Quota counters, presence and synchronization scheduling live in memory and target **one Backend instance** performing Google operations. Restarting clears these counters; they do not coordinate multiple processes. Do not run a local Google-processing Backend and the deployed Backend concurrently against the same DB/project. Use a separate test DB/project, or point the local Frontend at the deployed Backend. PostgreSQL source locks and durable write batches are retained, but they do not make in-memory quotas or presence shared. No Redis or schema migration is required for this single-instance deployment.
 
 ## Getting Started
 

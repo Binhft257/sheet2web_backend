@@ -16,6 +16,7 @@ import { ConfigService } from '@nestjs/config';
 import type { sheets_v4 } from 'googleapis';
 import { GoogleSheetsMetadata } from './types/google-sheets-metadata.type';
 import { GoogleSheetsRequestExecutor } from './google-sheets-request.executor';
+import type { GoogleRequestPriority } from './google-sheets-quota.service';
 import {
   GRID_LIMITS,
   type GoogleGridSheet,
@@ -76,12 +77,14 @@ export class GoogleSheetsService {
     previewRows?: number;
     googleAccess?: GoogleAccess;
     includeEditState?: boolean;
+    priority?: GoogleRequestPriority;
   }): Promise<GridSnapshot & { sheetName: string; editState?: GridEditState }> {
     // Lightweight preflight prevents an unbounded grid download and resolves renamed tabs by ID.
     // This only reads metadata; deletion is exclusively the owner's explicit tab-sync operation.
     const metadata = await this.getSpreadsheetMetadata(
       input.spreadsheetId,
       input.googleAccess,
+      input.priority,
     );
     const tab = metadata.sheets.find((sheet) =>
       input.googleSheetId != null
@@ -97,16 +100,18 @@ export class GoogleSheetsService {
     const rows = Number(tab.metadataJson.rowCount);
     const columns = Number(tab.metadataJson.columnCount);
     const range = resolveGridRange(input.rangeA1Notation, rows, columns);
-    const client = await this.client(input.googleAccess);
-    const response = await this.requests.run(() =>
-      client.spreadsheets.get(
-        {
-          spreadsheetId: input.spreadsheetId,
-          ranges: [buildA1Range(tab.sheetName, gridRangeA1(range))],
-          fields: GRID_FIELDS,
-        },
-        REQUEST_OPTIONS,
-      ),
+    const { client, account } = await this.client(input.googleAccess);
+    const response = await this.requests.run(
+      () =>
+        client.spreadsheets.get(
+          {
+            spreadsheetId: input.spreadsheetId,
+            ranges: [buildA1Range(tab.sheetName, gridRangeA1(range))],
+            fields: GRID_FIELDS,
+          },
+          REQUEST_OPTIONS,
+        ),
+      { account, priority: input.priority },
     );
     const sheet = (
       response as { data?: { sheets?: GoogleGridSheet[] } }
@@ -168,19 +173,22 @@ export class GoogleSheetsService {
   async getSpreadsheetMetadata(
     spreadsheetId: string,
     access?: GoogleAccess,
+    priority?: GoogleRequestPriority,
   ): Promise<GoogleSheetsMetadata> {
-    const sheets = await this.client(access);
+    const { client: sheets, account } = await this.client(access);
 
     try {
-      const response = await this.requests.run(() =>
-        sheets.spreadsheets.get(
-          {
-            spreadsheetId,
-            fields:
-              'properties.title,properties.locale,properties.timeZone,sheets.properties',
-          },
-          REQUEST_OPTIONS,
-        ),
+      const response = await this.requests.run(
+        () =>
+          sheets.spreadsheets.get(
+            {
+              spreadsheetId,
+              fields:
+                'properties.title,properties.locale,properties.timeZone,sheets.properties',
+            },
+            REQUEST_OPTIONS,
+          ),
+        { account, priority },
       );
 
       const properties = (response.data?.properties ??
@@ -278,16 +286,18 @@ export class GoogleSheetsService {
     }
   }
 
-  private async client(access?: GoogleAccess): Promise<sheets_v4.Sheets> {
+  private async client(
+    access?: GoogleAccess,
+  ): Promise<{ client: sheets_v4.Sheets; account: string }> {
     if (access) {
       if (!this.connections)
         throw new InternalServerErrorException('Kết nối Google chưa sẵn sàng.');
-      return this.connections.client(access);
+      return this.connections.requestClient(access);
     }
     const key = this.configService.get<string>('GOOGLE_SHEETS_API_KEY');
     if (!key)
       throw new InternalServerErrorException('Thiếu GOOGLE_SHEETS_API_KEY');
-    return this.createSheetsClient(key);
+    return { client: this.createSheetsClient(key), account: 'public-api-key' };
   }
 
   private createSheetsClient(apiKey: string): sheets_v4.Sheets {

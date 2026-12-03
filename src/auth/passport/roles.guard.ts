@@ -22,8 +22,9 @@ export class RolesGuard implements CanActivate {
       return true;
     }
 
-    const request = context.switchToHttp().getRequest();
-    const user = request.user as { role?: UserRole } | undefined;
+    const { user } = context
+      .switchToHttp()
+      .getRequest<{ user?: { role?: UserRole } }>();
 
     if (!user || !user.role) {
       throw new ForbiddenException('Bạn không có quyền truy cập.');

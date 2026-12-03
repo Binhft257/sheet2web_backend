@@ -47,7 +47,7 @@ import { HandlebarsAdapter } from '@nestjs-modules/mailer/adapters/handlebars.ad
     TypeOrmModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
-      useFactory: async (configService: ConfigService) => ({
+      useFactory: (configService: ConfigService) => ({
         type: 'postgres',
         url: configService.get<string>('DATABASE_URL'),
         autoLoadEntities: true,
@@ -57,10 +57,10 @@ import { HandlebarsAdapter } from '@nestjs-modules/mailer/adapters/handlebars.ad
     MailerModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
-      useFactory: async (config: ConfigService) => ({
+      useFactory: (config: ConfigService) => ({
         transport: {
           host: config.get<string>('MAIL_HOST'),
-          port: config.get('MAIL_PORT'),
+          port: Number(config.get<string>('MAIL_PORT')),
           secure: true,
           auth: {
             user: config.get<string>('MAIL_USER'),
@@ -68,7 +68,7 @@ import { HandlebarsAdapter } from '@nestjs-modules/mailer/adapters/handlebars.ad
           },
         },
         defaults: {
-          from: config.get('MAIL_FROM'),
+          from: config.get<string>('MAIL_FROM'),
         },
         template: {
           dir: __dirname + '/mail/templates',

@@ -7,6 +7,7 @@ import { TypeOrmModule } from '@nestjs/typeorm/dist/typeorm.module';
 import { GoogleSheetsModule } from '../../google-sheets/google-sheets.module';
 import { ViewSyncScheduler } from './view-sync.scheduler';
 import { UsersModule } from '../users/users.module';
+import { ViewPresenceService } from './view-presence.service';
 
 @Module({
   imports: [
@@ -16,7 +17,7 @@ import { UsersModule } from '../users/users.module';
     ViewPermissionsModule,
   ],
   controllers: [ViewsController, PublicViewsController],
-  providers: [ViewsService, ViewSyncScheduler],
-  exports: [ViewsService],
+  providers: [ViewsService, ViewSyncScheduler, ViewPresenceService],
+  exports: [ViewsService, ViewSyncScheduler],
 })
 export class ViewsModule {}

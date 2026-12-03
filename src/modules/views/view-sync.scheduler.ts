@@ -10,6 +10,11 @@ import { DataSource, IsNull } from 'typeorm';
 import { View } from './entities/view.entity';
 import { ViewStatusEnum } from '../../common/enums/database.enums';
 import { ViewsService } from './views.service';
+import { ViewPresenceService } from './view-presence.service';
+import {
+  GoogleQuotaException,
+  type GoogleRequestPriority,
+} from '../../google-sheets/google-sheets-quota.service';
 
 /** In-process scheduler for the current single-instance MVP deployment. */
 @Injectable()
@@ -19,11 +24,14 @@ export class ViewSyncScheduler implements OnModuleInit, OnModuleDestroy {
   private readonly failures = new Map<string, number>();
   private timer?: ReturnType<typeof setInterval>;
   private ticking = false;
+  private readonly running = new Map<string, Promise<void>>();
+  private readonly requiredRefresh = new Set<string>();
 
   constructor(
     @InjectDataSource() private readonly database: DataSource,
     private readonly views: ViewsService,
     private readonly config: ConfigService,
+    private readonly presence: ViewPresenceService,
   ) {}
 
   onModuleInit() {
@@ -50,10 +58,16 @@ export class ViewSyncScheduler implements OnModuleInit, OnModuleDestroy {
         if (!active.has(id)) {
           this.dueAt.delete(id);
           this.failures.delete(id);
+          this.requiredRefresh.delete(id);
         }
       const now = Date.now();
       const due = pages
         .filter((page) => {
+          if (
+            !this.presence.hasViewers(page.id) &&
+            !this.requiredRefresh.has(page.id)
+          )
+            return false;
           if (!this.dueAt.has(page.id)) {
             let hash = 0;
             for (const letter of page.id)
@@ -74,27 +88,10 @@ export class ViewSyncScheduler implements OnModuleInit, OnModuleDestroy {
         Array.from({ length: Math.min(concurrency, due.length) }, async () => {
           while (index < due.length) {
             const page = due[index++];
-            try {
-              // No tab listing sync, deletion or cascading cleanup is invoked here.
-              await this.views.publish(page.ownerId, page.id, 'background');
-              this.failures.delete(page.id);
-              this.dueAt.set(page.id, Date.now() + this.interval(page));
-            } catch {
-              const failures = (this.failures.get(page.id) ?? 0) + 1;
-              this.failures.set(page.id, failures);
-              const interval = this.interval(page);
-              this.dueAt.set(
-                page.id,
-                Date.now() +
-                  Math.max(
-                    interval,
-                    Math.min(interval * 2 ** Math.min(failures, 4), 300_000),
-                  ),
-              );
-              this.logger.warn(
-                `Đồng bộ trang ${page.id} thất bại; sẽ thử lại sau.`,
-              );
-            }
+            await this.synchronize(
+              page,
+              this.requiredRefresh.has(page.id) ? 'interactive' : 'background',
+            );
           }
         }),
       );
@@ -105,6 +102,70 @@ export class ViewSyncScheduler implements OnModuleInit, OnModuleDestroy {
     } finally {
       this.ticking = false;
     }
+  }
+
+  wake(
+    page: Pick<
+      View,
+      'id' | 'ownerId' | 'refreshIntervalSeconds' | 'lastPublishedAt'
+    >,
+  ) {
+    if (this.config.get<string>('SHEET2WEB_SYNC_ENABLED') === 'false') return;
+    const due =
+      this.dueAt.get(page.id) ??
+      (page.lastPublishedAt?.getTime() ?? 0) + this.interval(page);
+    if (due <= Date.now()) void this.synchronize(page, 'interactive');
+    else this.dueAt.set(page.id, due);
+  }
+
+  isSyncing(viewId: string): boolean {
+    return this.running.has(viewId);
+  }
+
+  async refreshAfterWrite(page: Pick<View, 'id' | 'ownerId'>) {
+    this.requiredRefresh.add(page.id);
+    await this.synchronize(
+      { ...page, refreshIntervalSeconds: 60 },
+      'interactive',
+    );
+  }
+
+  private synchronize(
+    page: Pick<View, 'id' | 'ownerId' | 'refreshIntervalSeconds'>,
+    priority: GoogleRequestPriority,
+  ): Promise<void> {
+    const existing = this.running.get(page.id);
+    if (existing) return existing;
+    const task = (async () => {
+      try {
+        await this.views.publish(page.ownerId, page.id, 'background', priority);
+        this.failures.delete(page.id);
+        this.requiredRefresh.delete(page.id);
+        this.dueAt.set(page.id, Date.now() + this.interval(page));
+      } catch (error) {
+        const failures = (this.failures.get(page.id) ?? 0) + 1;
+        this.failures.set(page.id, failures);
+        const retry =
+          error instanceof GoogleQuotaException
+            ? error.retryAfterMs
+            : Math.max(
+                this.interval(page),
+                Math.min(
+                  this.interval(page) * 2 ** Math.min(failures, 4),
+                  300_000,
+                ),
+              );
+        this.dueAt.set(
+          page.id,
+          Date.now() + retry + Math.floor(Math.random() * 500),
+        );
+        this.logger.warn(`Đồng bộ trang ${page.id} thất bại; sẽ thử lại sau.`);
+      } finally {
+        this.running.delete(page.id);
+      }
+    })();
+    this.running.set(page.id, task);
+    return task;
   }
 
   private interval(page: Pick<View, 'refreshIntervalSeconds'>): number {

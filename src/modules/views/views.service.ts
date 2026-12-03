@@ -43,6 +43,7 @@ import { ShareToken } from '../share-tokens/entities/share-token.entity';
 import { hashShareToken } from '../share-tokens/utils/share-token.util';
 import { readGridSnapshotMetadata } from '../../google-sheets/grid/grid-snapshot.metadata';
 import { hashGridSnapshot } from '../../google-sheets/grid/grid-snapshot.hash';
+import type { GoogleRequestPriority } from '../../google-sheets/google-sheets-quota.service';
 
 type PublicationResult = {
   id: string;
@@ -60,6 +61,7 @@ type PublicationResult = {
 
 type PublicationRequest = {
   mode: 'manual' | 'background';
+  priority?: GoogleRequestPriority;
   changes?: UpdateViewDto;
 };
 
@@ -396,8 +398,9 @@ export class ViewsService {
     userId: string,
     viewId: string,
     mode: 'manual' | 'background' = 'manual',
+    priority?: GoogleRequestPriority,
   ): Promise<PublicationResult> {
-    return this.runPublication(userId, viewId, { mode });
+    return this.runPublication(userId, viewId, { mode, priority });
   }
 
   private async runPublication(
@@ -459,7 +462,7 @@ export class ViewsService {
   private async publishSnapshot(
     userId: string,
     viewId: string,
-    { mode, changes }: PublicationRequest,
+    { mode, changes, priority }: PublicationRequest,
   ): Promise<PublicationResult> {
     const view = await this.typeOrmDataSource.manager.findOne(View, {
       where: { id: viewId, deletedAt: IsNull() },
@@ -535,6 +538,8 @@ export class ViewsService {
       .orderBy('snapshot.version_no', 'DESC')
       .getOne();
     const grid = await this.googleSheetsService.getGridSnapshot({
+      priority:
+        priority ?? (mode === 'background' ? 'background' : 'interactive'),
       spreadsheetId: dataSource.spreadsheetId,
       googleSheetId: sourceSheet.googleSheetId,
       sheetName: sourceSheet.sheetName,
@@ -709,6 +714,7 @@ export class ViewsService {
     slug: string,
     userId?: string,
     shareToken?: string,
+    options: { embed?: boolean } = {},
   ) {
     const normalizedSlug = slug.trim();
     if (!normalizedSlug) {
@@ -725,6 +731,9 @@ export class ViewsService {
     if (!view) {
       throw new NotFoundException('Không tìm thấy view.');
     }
+
+    if (options.embed && view.accessMode !== AccessModeEnum.PUBLIC)
+      throw new ForbiddenException('Chỉ có thể nhúng trang công khai.');
 
     const currentSnapshot = await this.typeOrmDataSource.manager
       .createQueryBuilder(ViewSnapshot, 'snapshot')
@@ -751,12 +760,45 @@ export class ViewsService {
     }
 
     const response = this.toPublishedResponse(view, currentSnapshot);
-    return this.accessPolicy
-      ? {
-          ...response,
-          capabilities: await this.accessPolicy.capabilities(view, userId),
-        }
-      : response;
+    const result =
+      !options.embed && this.accessPolicy
+        ? {
+            ...response,
+            capabilities: await this.accessPolicy.capabilities(view, userId),
+          }
+        : {
+            ...response,
+            capabilities: { role: 'viewer' as const, canEdit: false },
+          };
+    return result;
+  }
+
+  /** Presence checks authorization without consuming another share-link use or loading cell data. */
+  async authorizePresence(
+    slug: string,
+    userId?: string,
+    shareToken?: string,
+    embed = false,
+  ) {
+    const view = await this.typeOrmDataSource.manager
+      .createQueryBuilder(View, 'view')
+      .where('LOWER(view.slug) = LOWER(:slug)', { slug: slug.trim() })
+      .andWhere('view.deleted_at IS NULL')
+      .andWhere('view.status = :status', { status: ViewStatusEnum.PUBLISHED })
+      .getOne();
+    if (!view) throw new NotFoundException('Không tìm thấy view.');
+    if (
+      (embed && view.accessMode !== AccessModeEnum.PUBLIC) ||
+      (view.accessMode === AccessModeEnum.PRIVATE &&
+        !(await this.canViewPrivatePublishedView(
+          view,
+          userId,
+          shareToken,
+          false,
+        )))
+    )
+      throw new ForbiddenException('Bạn không có quyền xem view này.');
+    return view;
   }
 
   async remove(userId: string, viewId: string) {

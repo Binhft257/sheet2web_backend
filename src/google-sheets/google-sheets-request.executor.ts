@@ -4,6 +4,13 @@ import {
   Injectable,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import {
+  GOOGLE_BUSY_MESSAGE,
+  GoogleQuotaException,
+  GoogleWriteQuotaException,
+  GoogleSheetsQuotaService,
+  type GoogleRequestContext,
+} from './google-sheets-quota.service';
 
 export function googleErrorStatus(error: unknown): number | undefined {
   if (!error || typeof error !== 'object') return undefined;
@@ -13,6 +20,33 @@ export function googleErrorStatus(error: unknown): number | undefined {
   };
   const status = candidate.response?.status ?? candidate.code;
   return typeof status === 'number' ? status : undefined;
+}
+
+export function isGoogleQuotaError(error: unknown): boolean {
+  if (googleErrorStatus(error) === 429) return true;
+  const payload = (
+    error as {
+      response?: {
+        data?: {
+          error?: {
+            errors?: Array<{ reason?: string }>;
+            details?: Array<{ reason?: string }>;
+          };
+        };
+      };
+    }
+  )?.response?.data?.error;
+  return (
+    googleErrorStatus(error) === 403 &&
+    [...(payload?.errors ?? []), ...(payload?.details ?? [])].some(
+      ({ reason }) =>
+        [
+          'rateLimitExceeded',
+          'userRateLimitExceeded',
+          'RATE_LIMIT_EXCEEDED',
+        ].includes(reason ?? ''),
+    )
+  );
 }
 
 /** A denied read may need OAuth; configuration and quota errors do not. */
@@ -51,41 +85,51 @@ export function canRequestGoogleAccess(error: unknown): boolean {
 @Injectable()
 export class GoogleSheetsRequestExecutor {
   private active = 0;
-  private readonly requestTimes = {
-    read: [] as number[],
-    write: [] as number[],
-  };
+  constructor(private readonly quota: GoogleSheetsQuotaService) {}
 
-  private checkQuota(kind: 'read' | 'write') {
-    const now = Date.now();
-    const times = this.requestTimes[kind];
-    while (times.length && times[0] <= now - 60000) times.shift();
-    if (times.length >= (kind === 'read' ? 50 : 40))
-      throw new HttpException(
-        'Đang có nhiều yêu cầu Google Sheets. Các thay đổi sẽ được thử lại sau.',
-        429,
-      );
-    times.push(now);
-  }
-
-  async runWrite<T>(operation: () => Promise<T>): Promise<T> {
-    await this.acquire();
+  async runWrite<T>(
+    operation: () => Promise<T>,
+    context: GoogleRequestContext,
+  ): Promise<T> {
     try {
-      this.checkQuota('write');
+      await this.acquire(context);
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException)
+        throw new GoogleWriteQuotaException(1000);
+      throw error;
+    }
+    try {
+      try {
+        this.quota.acquire('write', context);
+      } catch (error) {
+        if (error instanceof GoogleQuotaException)
+          throw new GoogleWriteQuotaException(error.retryAfterMs);
+        throw error;
+      }
       return await operation();
+    } catch (error) {
+      if (isGoogleQuotaError(error))
+        throw new GoogleWriteQuotaException(60_000, false);
+      throw error;
     } finally {
       this.release();
     }
   }
-  private readonly waiting: Array<() => void> = [];
+  private readonly waiting: Array<{
+    resolve: () => void;
+    priority: GoogleRequestContext['priority'];
+  }> = [];
   private readonly concurrency = 2;
 
-  async run<T>(operation: () => Promise<T>): Promise<T> {
+  async run<T>(
+    operation: () => Promise<T>,
+    context: GoogleRequestContext = { account: 'public-api-key' },
+  ): Promise<T> {
     for (let attempt = 0; attempt < 3; attempt++) {
-      await this.acquire();
+      await this.acquire(context);
       let failure: unknown;
       try {
-        this.checkQuota('read');
+        this.quota.acquire('read', context);
         return await operation();
       } catch (error) {
         failure = error;
@@ -94,7 +138,8 @@ export class GoogleSheetsRequestExecutor {
       }
       if (failure instanceof HttpException) throw failure;
       const status = googleErrorStatus(failure);
-      if (status === 400 || status === 403 || status === 404) {
+      const quotaError = isGoogleQuotaError(failure);
+      if (!quotaError && (status === 400 || status === 403 || status === 404)) {
         throw new BadRequestException({
           statusCode: 400,
           error: 'Bad Request',
@@ -106,36 +151,44 @@ export class GoogleSheetsRequestExecutor {
         });
       }
       const temporary =
+        quotaError ||
         status === undefined ||
         status === 408 ||
         status === 429 ||
         status >= 500;
       if (!temporary || attempt === 2) {
+        if (quotaError) throw new GoogleQuotaException(60_000, false);
         // Do not expose Google's response, request URL/API key, cell values or formulas.
         throw new ServiceUnavailableException(
           'Google Sheets tạm thời không khả dụng. Vui lòng thử lại sau.',
         );
       }
-      await this.delay(250 * 2 ** attempt + Math.floor(Math.random() * 100));
+      await this.delay(
+        (quotaError ? 1000 : 250) * 2 ** attempt +
+          Math.floor(Math.random() * 250),
+      );
     }
     throw new ServiceUnavailableException('Không thể đọc Google Sheets.');
   }
 
-  private acquire(): Promise<void> {
+  private acquire(context: GoogleRequestContext): Promise<void> {
     if (this.active < this.concurrency) {
       this.active++;
       return Promise.resolve();
     }
     if (this.waiting.length >= 50)
-      throw new ServiceUnavailableException(
-        'Đang có nhiều yêu cầu đọc Google Sheets. Vui lòng thử lại.',
-      );
-    return new Promise((resolve) => this.waiting.push(resolve));
+      throw new ServiceUnavailableException(GOOGLE_BUSY_MESSAGE);
+    return new Promise((resolve) =>
+      this.waiting.push({ resolve, priority: context.priority }),
+    );
   }
 
   private release() {
-    const next = this.waiting.shift();
-    if (next) next();
+    const preferred = this.waiting.findIndex(
+      (item) => item.priority !== 'background',
+    );
+    const next = this.waiting.splice(preferred < 0 ? 0 : preferred, 1)[0];
+    if (next) next.resolve();
     else this.active--;
   }
 
