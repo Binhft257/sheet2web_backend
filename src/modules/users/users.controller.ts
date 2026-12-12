@@ -28,6 +28,7 @@ import type { Request } from 'express';
 import { UsersService } from './users.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { UserResponseDto } from './dto/user-response.dto';
 import { Roles } from '../../decorator/roles.decorator';
 import { UserRole } from '../../common/enums/user-role.enum';
 
@@ -44,7 +45,10 @@ export class UsersController {
   })
   @ApiBearerAuth()
   @ApiBody({ type: CreateUserDto })
-  @ApiCreatedResponse({ description: 'Tạo người dùng thành công.' })
+  @ApiCreatedResponse({
+    description: 'Tạo người dùng thành công.',
+    type: UserResponseDto,
+  })
   @ApiBadRequestResponse({ description: 'Dữ liệu người dùng không hợp lệ.' })
   @ApiUnauthorizedResponse({ description: 'Thiếu hoặc sai Bearer token.' })
   create(@Body() createUserDto: CreateUserDto) {
@@ -56,10 +60,13 @@ export class UsersController {
   @ApiBearerAuth()
   @ApiOperation({
     summary: 'Danh sách người dùng',
-    description:
-      'Trả về toàn bộ người dùng. Chỉ admin được phép.',
+    description: 'Trả về toàn bộ người dùng. Chỉ admin được phép.',
   })
-  @ApiOkResponse({ description: 'Trả về danh sách người dùng thành công.' })
+  @ApiOkResponse({
+    description: 'Trả về danh sách người dùng thành công.',
+    type: UserResponseDto,
+    isArray: true,
+  })
   @ApiUnauthorizedResponse({ description: 'Thiếu hoặc sai Bearer token.' })
   findAll() {
     return this.usersService.findAll();
@@ -71,7 +78,10 @@ export class UsersController {
     summary: 'Lấy hồ sơ của tôi',
     description: 'Trả về thông tin hồ sơ của người dùng đang đăng nhập.',
   })
-  @ApiOkResponse({ description: 'Trả về hồ sơ thành công.' })
+  @ApiOkResponse({
+    description: 'Trả về hồ sơ thành công.',
+    type: UserResponseDto,
+  })
   @ApiUnauthorizedResponse({ description: 'Thiếu hoặc sai Bearer token.' })
   findMe(@Req() req: Request & { user?: { id?: string } }) {
     const userId = req.user?.id;
@@ -92,7 +102,10 @@ export class UsersController {
     description: 'Trả về một người dùng theo ID. Chỉ admin được phép.',
   })
   @ApiParam({ name: 'id', description: 'ID người dùng.' })
-  @ApiOkResponse({ description: 'Trả về người dùng thành công.' })
+  @ApiOkResponse({
+    description: 'Trả về người dùng thành công.',
+    type: UserResponseDto,
+  })
   @ApiUnauthorizedResponse({ description: 'Thiếu hoặc sai Bearer token.' })
   @ApiNotFoundResponse({ description: 'Không tìm thấy người dùng.' })
   findOne(@Param('id') id: string) {
@@ -108,7 +121,10 @@ export class UsersController {
   })
   @ApiParam({ name: 'id', description: 'ID người dùng.' })
   @ApiBody({ type: UpdateUserDto })
-  @ApiOkResponse({ description: 'Cập nhật người dùng thành công.' })
+  @ApiOkResponse({
+    description: 'Cập nhật người dùng thành công.',
+    type: UserResponseDto,
+  })
   @ApiBadRequestResponse({ description: 'Dữ liệu người dùng không hợp lệ.' })
   @ApiUnauthorizedResponse({ description: 'Thiếu hoặc sai Bearer token.' })
   @ApiNotFoundResponse({ description: 'Không tìm thấy người dùng.' })
@@ -125,7 +141,10 @@ export class UsersController {
   })
   @ApiParam({ name: 'id', description: 'UUID của người dùng.', format: 'uuid' })
   @ApiNoContentResponse({ description: 'Xóa người dùng thành công.' })
-  @ApiOkResponse({ description: 'Trả về kết quả xóa thành công.' })
+  @ApiOkResponse({
+    description: 'Trả về kết quả xóa thành công.',
+    type: UserResponseDto,
+  })
   @ApiBadRequestResponse({ description: 'ID người dùng không hợp lệ.' })
   @ApiUnauthorizedResponse({ description: 'Thiếu hoặc sai Bearer token.' })
   @ApiNotFoundResponse({ description: 'Không tìm thấy người dùng.' })

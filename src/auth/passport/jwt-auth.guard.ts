@@ -23,14 +23,11 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     return super.canActivate(context);
   }
 
-  handleRequest(err, user, info) {
-    // You can throw an exception based on either "info" or "err" arguments
+  handleRequest<TUser>(err: unknown, user: TUser | false | null): TUser {
+    if (err instanceof Error) throw err;
     if (err || !user) {
-      throw (
-        err ||
-        new UnauthorizedException(
-          'Access Token không hợp lệ hoặc không có tại Header',
-        )
+      throw new UnauthorizedException(
+        'Access Token không hợp lệ hoặc không có tại Header',
       );
     }
     return user;

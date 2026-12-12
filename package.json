@@ -35,8 +35,8 @@
     "class-validator": "^0.15.1",
     "dayjs": "^1.11.20",
     "googleapis": "^171.4.0",
-    "handlebars": "^4.7.9",
-    "nodemailer": "^8.0.5",
+    "handlebars": "^4.7.10",
+    "nodemailer": "^10.6.3",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",
     "passport-local": "^1.0.0",
@@ -91,5 +91,10 @@
     ],
     "coverageDirectory": "../coverage",
     "testEnvironment": "node"
+  },
+  "overrides": {
+    "glob": "14.0.6",
+    "minimatch@>=7 <11.0.8": "11.0.10",
+    "brace-expansion@1": "1.1.22"
   }
 }

@@ -10,6 +10,7 @@
   Post,
   Query,
   Req,
+  Res,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
@@ -27,7 +28,12 @@ import {
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
-import type { Request } from 'express';
+import type { Request, Response } from 'express';
+import { createHash } from 'node:crypto';
+import { ViewPresenceService } from './view-presence.service';
+import { ViewPresenceDto } from './dto/view-presence.dto';
+import { ViewSyncScheduler } from './view-sync.scheduler';
+import { matchesEtag, publishedViewEtag } from './published-view-response';
 import { ViewsService } from './views.service';
 import { CreateViewDto } from './dto/create-view.dto';
 import { ListMyViewsQueryDto } from './dto/list-my-views-query.dto';
@@ -35,6 +41,7 @@ import { UpdateViewDto } from './dto/update-view.dto';
 import { JwtAuthGuard } from '../../auth/passport/jwt-auth.guard';
 import { Public } from '../../decorator/customize';
 import { JwtService } from '@nestjs/jwt';
+import { UsersService } from '../users/users.service';
 
 @ApiTags('View')
 @Controller('views')
@@ -274,6 +281,9 @@ export class PublicViewsController {
   constructor(
     private readonly viewsService: ViewsService,
     private readonly jwtService: JwtService,
+    private readonly usersService: UsersService,
+    private readonly presence: ViewPresenceService,
+    private readonly scheduler: ViewSyncScheduler,
   ) {}
 
   @Public()
@@ -294,11 +304,77 @@ export class PublicViewsController {
   @ApiNotFoundResponse({ description: 'Không tìm thấy view đã publish.' })
   async findPublishedBySlug(
     @Req() req: Request,
+    @Res() res: Response,
     @Param('slug') slug: string,
     @Query('shareToken') shareToken?: string,
   ) {
     const userId = await this.getOptionalUserId(req);
-    return this.viewsService.findPublishedBySlug(slug, userId, shareToken);
+    const data = await this.viewsService.findPublishedBySlug(
+      slug,
+      userId,
+      shareToken,
+    );
+    return this.sendSnapshot(req, res, data);
+  }
+
+  @Public()
+  @Get(':slug/embed')
+  async embed(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Param('slug') slug: string,
+  ) {
+    const data = await this.viewsService.findPublishedBySlug(
+      slug,
+      undefined,
+      undefined,
+      { embed: true },
+    );
+    return this.sendSnapshot(req, res, data);
+  }
+
+  @Public()
+  @Post(':slug/presence')
+  async heartbeat(
+    @Req() req: Request,
+    @Param('slug') slug: string,
+    @Body() body: ViewPresenceDto,
+    @Query('shareToken') shareToken?: string,
+    @Query('embed') embed?: string,
+  ) {
+    const userId =
+      embed === '1' ? undefined : await this.getOptionalUserId(req);
+    const view = await this.viewsService.authorizePresence(
+      slug,
+      userId,
+      shareToken,
+      embed === '1',
+    );
+    const identity = createHash('sha256')
+      .update(`${userId ?? shareToken ?? 'anonymous'}:${body.sessionId}`)
+      .digest('hex');
+    const state = this.presence.touch(view.id, identity, body.active);
+    if (state.firstViewer) this.scheduler.wake(view);
+    return {
+      viewerCount: state.viewerCount,
+      syncPending: this.scheduler.isSyncing(view.id),
+    };
+  }
+
+  private sendSnapshot(
+    req: Request,
+    res: Response,
+    data: Awaited<ReturnType<ViewsService['findPublishedBySlug']>>,
+  ) {
+    const etag = publishedViewEtag(data);
+    res.set({
+      ETag: etag,
+      'Cache-Control': 'private, no-cache',
+      Vary: 'Authorization, Cookie',
+    });
+    if (matchesEtag(req.header('if-none-match'), etag))
+      return res.status(304).end();
+    return res.json(data);
   }
 
   private async getOptionalUserId(req: Request) {
@@ -316,7 +392,9 @@ export class PublicViewsController {
       const payload = await this.jwtService.verifyAsync<{ sub?: string }>(
         accessToken,
       );
-      return payload.sub;
+      if (!payload.sub) return undefined;
+      const user = await this.usersService.findActiveById(payload.sub);
+      return user?.id;
     } catch {
       return undefined;
     }

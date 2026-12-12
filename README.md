@@ -1,6 +1,6 @@
 # Sheet2Web
 
-Sheet2Web is a NestJS backend API for turning public Google Sheets into publishable web views. It provides user authentication, Google Sheets data-source syncing, view publishing, public view access, viewer dashboards, permissions, share tokens, and supporting domain modules.
+Sheet2Web is a NestJS backend API for turning public or OAuth-connected Google Sheets into publishable web views. It provides user authentication, Google Sheets data-source syncing, view publishing, viewer dashboards, viewer/editor permissions, queued cell editing, share tokens, and public embed access.
 
 ## Table of Contents
 
@@ -8,6 +8,7 @@ Sheet2Web is a NestJS backend API for turning public Google Sheets into publisha
 - [Tech Stack](#tech-stack)
 - [Current Features](#current-features)
 - [System Flow](#system-flow)
+- [Google Sheets Request Budgets](#google-sheets-request-budgets)
 - [Getting Started](#getting-started)
 - [Environment Variables](#environment-variables)
 - [Running The Project](#running-the-project)
@@ -15,12 +16,11 @@ Sheet2Web is a NestJS backend API for turning public Google Sheets into publisha
 - [API Endpoints](#api-endpoints)
 - [Project Structure](#project-structure)
 - [Scripts](#scripts)
-- [Future Updates](#future-updates)
 - [Notes](#notes)
 
 ## About The Project
 
-This project is a backend API built with NestJS and TypeScript. It lets authenticated users connect Google Sheets as data sources, read sheet metadata and values through the Google Sheets API, create views from full sheets or ranges, publish snapshots, and expose published views by slug with optional owner, permission, or share-token access.
+This project is a backend API built with NestJS and TypeScript. It lets authenticated users connect Google Sheets as data sources, preserve cell data and layout in published snapshots, create views from full sheets or ranges, and share them by slug with owner, permission, or share-token access. Google OAuth supports private source sheets and writes through the source owner's connected account; a source sheet's visibility is independent of a published view's access mode.
 
 ## Tech Stack
 
@@ -51,6 +51,7 @@ This project is a backend API built with NestJS and TypeScript. It lets authenti
 - Swagger UI served at `/api/docs`.
 - PostgreSQL persistence through TypeORM entities, repositories, transactions, and query builders.
 - Google Sheets data-source creation from a Google Sheet URL.
+- Google OAuth connections for private sources, with encrypted refresh-token storage and connection management.
 - Google Sheet metadata sync, including spreadsheet title and sheet/tab metadata.
 - Data-source listing with pagination, search, and status filtering.
 - Data-source updating, soft deletion, sheet listing, and data preview.
@@ -59,10 +60,12 @@ This project is a backend API built with NestJS and TypeScript. It lets authenti
 - Optional authenticated access detection on public views.
 - Private published view access by owner, explicit permission, or valid share token.
 - Viewer dashboard and viewer listing for views explicitly shared through permissions.
-- View permissions by user email.
+- View permissions by user email, with `viewer` and `editor` roles.
+- Manual cell-save batches, revision checks, durable change logs, and a background write worker.
+- Viewer presence for owners and viewers, with background synchronization paused when nobody is watching.
+- Conditional snapshot responses with ETag/304 and public-only embed access.
 - Share-token creation, listing, and revocation.
 - Mail sending for account activation and password reset.
-- Supporting domain modules for themes, source sheets, source tables, sync histories, audit logs, cell change logs, and view snapshots. These modules currently provide entities/services/DTOs but do not expose public CRUD controllers.
 
 ## System Flow
 
@@ -84,15 +87,42 @@ This project is a backend API built with NestJS and TypeScript. It lets authenti
 
 1. An authenticated user creates a data source with a Google Sheet URL.
 2. The server extracts the Google spreadsheet ID from the URL.
-3. `GoogleSheetsService` reads spreadsheet metadata using `GOOGLE_SHEETS_API_KEY`.
+3. `GoogleSheetsService` reads spreadsheet metadata using `GOOGLE_SHEETS_API_KEY` for public sources, or the owner's selected Google OAuth connection.
 4. The server stores the data source and its sheet tabs.
 5. The user creates a view from a data source and source sheet.
 6. The user publishes the view.
-7. The server reads Google Sheet values for the selected full sheet or range.
-8. The server stores the published data as a current `ViewSnapshot`.
+7. The server reads the selected full sheet or range, including cell values, formatting, dimensions, and merged cells, and builds a `GridLayout`.
+8. The server stores the published data and layout as a current `ViewSnapshot`. Background refreshes reuse the current snapshot when content is unchanged. When a new snapshot is saved, retention keeps the five latest versions for that view.
 9. A published view can be opened through `/api/v/:slug`.
 10. Private views require ownership, explicit permission, or a valid `shareToken` query parameter.
-11. Published views are automatically republished on a short interval by `ViewsService`.
+11. `ViewSyncScheduler` refreshes published views with active viewer sessions, normally every 60 seconds. Preview, explicit publishing and refreshing snapshots after writes do not require an active viewer.
+12. `/api/v/:slug/embed` serves public published views in read-only mode. A private source sheet can back a public embed, but a private view cannot be embedded, even with an owner token or share token.
+
+### Google Connection and Editing Flow
+
+1. A signed-in owner starts a connection through `POST /api/google-connections/authorize`; the frontend opens the returned Google consent URL.
+2. OAuth requests `openid`, `email`, and `https://www.googleapis.com/auth/spreadsheets`.
+3. The frontend callback forwards `code` and `state` to `POST /api/google-connections/callback`. The backend checks the owner-bound, expiring state and PKCE verifier, exchanges the code, and verifies the Google identity and granted scope.
+4. The backend stores the refresh token encrypted with AES-256-GCM in `google_connections`; connection responses expose connection details without refresh tokens or the Client Secret.
+5. The owner creates or updates a data source with `googleConnectionId`. Google still controls whether that account can read or edit the actual spreadsheet.
+6. The owner grants a registered Sheet2Web user `viewer` or `editor` access. The recipient signs in with that email; recipients do not need to connect their own Google accounts to edit through the source owner's connection.
+7. With writing enabled and an active source connection, an owner/editor loads `edit-context`, edits allowed cells locally, then explicitly saves a batch. Editing alone does not submit a write.
+8. The backend persists the batch, checks permissions and the base revision, and writes the changed cells through the worker. Batch status is `pending`, `applied`, or `error`; successful writes trigger snapshot refresh. Google can still reject a write if the connected account lacks edit access.
+
+## Google Sheets Request Budgets
+
+Read and write requests have separate per-minute limits. Each value below applies independently to reads and writes ([Google Sheets API limits](https://developers.google.com/workspace/sheets/api/limits)):
+
+| Scope | Google limit/minute | Sheet2Web default/minute |
+| --- | ---: | ---: |
+| Project | 300 | 250 |
+| Google account per project | 60 | 50 |
+
+Application budgets are configured through the variables in [Environment Variables](#environment-variables).
+
+The backend synchronizes views with active viewers every **60 seconds by default**, or at a longer configured view interval. Scheduled Google reads pause when nobody is watching. Frontend snapshot polling reads stored snapshots independently of this sync interval.
+
+When request capacity is exceeded, direct operations display: **“Đang có nhiều yêu cầu. Vui lòng thử lại.”**
 
 ## Getting Started
 
@@ -101,7 +131,7 @@ This project is a backend API built with NestJS and TypeScript. It lets authenti
 - Node.js compatible with NestJS 11 and TypeScript target `ES2023`
 - npm
 - PostgreSQL database
-- Google Sheets API key
+- Google Sheets API key for public sources; a Google OAuth web client for private sources and editing
 - SMTP credentials for activation and password reset emails
 
 ### Installation
@@ -112,7 +142,7 @@ npm install
 
 ## Environment Variables
 
-The project reads configuration through `ConfigService`. Create a `.env` file in the project root. A blank `.env.example` is included so new developers know which variables must be filled.
+The project reads configuration through `ConfigService`. Create a `.env` file in the project root using `.env.example`. With `NODE_ENV=production`, the app reads `.env.production` instead. The values below are placeholders; keep real secrets out of Git and the frontend bundle.
 
 ```env
 PORT=3000
@@ -122,6 +152,18 @@ JWT_SECRET=your_jwt_secret
 JWT_ACCESS_TOKEN_EXPIRED=3600
 
 GOOGLE_SHEETS_API_KEY=your_google_sheets_api_key
+
+GOOGLE_OAUTH_CLIENT_ID=your_google_oauth_client_id
+GOOGLE_OAUTH_CLIENT_SECRET=your_google_oauth_client_secret
+GOOGLE_OAUTH_REDIRECT_URI=http://localhost:3001/api/google-connections/callback
+GOOGLE_TOKEN_ENCRYPTION_KEY=your_base64_encoded_32_byte_key
+
+SHEET2WEB_WRITE_ENABLED=false
+SHEET2WEB_SYNC_ENABLED=true
+SHEET2WEB_GOOGLE_PROJECT_READ_RPM=250
+SHEET2WEB_GOOGLE_PROJECT_WRITE_RPM=250
+SHEET2WEB_GOOGLE_ACCOUNT_READ_RPM=50
+SHEET2WEB_GOOGLE_ACCOUNT_WRITE_RPM=50
 
 MAIL_HOST=smtp.example.com
 MAIL_PORT=465
@@ -135,8 +177,14 @@ Notes:
 - `PORT` is required by `main.ts`.
 - `DATABASE_URL` is used by TypeORM with `type: 'postgres'`.
 - `JWT_ACCESS_TOKEN_EXPIRED` is converted to a number before being passed to JWT sign options.
-- `MAIL_PORT` is read from the environment and passed directly to the mailer config.
-- Google Sheets must be publicly readable when using the current API-key based integration.
+- `MAIL_PORT` is converted to a number in the mailer config.
+- API-key sources must be publicly readable. OAuth sources use the selected connected account's permissions instead.
+- `GOOGLE_OAUTH_REDIRECT_URI` is the **frontend callback**, not a backend URL. This example uses frontend port `3001` and backend port `3000`; use the frontend's actual origin and deployment base path. Register that exact callback URI in the Google OAuth web client, and enable the Google Sheets API in the credentials' project.
+- `GOOGLE_TOKEN_ENCRYPTION_KEY` must decode to 32 bytes. Generate it once with `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"`, save it privately, and keep it stable so existing refresh tokens remain readable.
+- `SHEET2WEB_WRITE_ENABLED` defaults to disabled; only the exact value `true` enables editing and the write worker. Configure OAuth and ensure the database schema matches the entities, including `google_connections` and the cell-change queue indexes, before enabling it.
+- `SHEET2WEB_SYNC_ENABLED=false` disables the scheduled sync loop and viewer-triggered wake-ups. Explicit publishing and write-triggered refreshes are separate operations.
+- Optional scheduler settings: `SHEET2WEB_MIN_SYNC_SECONDS` (default `60`, range `30`–`3600`), `SHEET2WEB_DEFAULT_SYNC_SECONDS` (default `60`, used for views without a valid interval), and `SHEET2WEB_SYNC_CONCURRENCY` (default `2`, range `1`–`4`). A longer per-view interval still takes precedence over the minimum.
+- The app does not create or migrate the database schema on startup (`synchronize: false`). Apply schema changes separately before using new persistence features.
 
 ## Running The Project
 
@@ -167,6 +215,8 @@ Swagger UI is available at:
 ```txt
 http://localhost:3000/api/docs
 ```
+
+Swagger discovers routes from controllers. Request fields are described in the endpoint tables, examples below, and DTOs in source.
 
 ### Login Example
 
@@ -211,6 +261,18 @@ Content-Type: application/json
 }
 ```
 
+For a private source or write-back, first complete Google OAuth, then include the owner's connection ID:
+
+```json
+{
+  "sourceUrl": "https://docs.google.com/spreadsheets/d/<spreadsheet_id>/edit",
+  "title": "Sales Sheet",
+  "googleConnectionId": "00000000-0000-0000-0000-000000000000"
+}
+```
+
+`googleConnectionId` can also be set with `PATCH /api/data-sources/:id` to connect an existing source. Omitting it on create uses public API-key access; setting it to `null` on update switches back to public access and requires the sheet to be publicly readable.
+
 ### Create View Example
 
 ```http
@@ -231,6 +293,23 @@ Content-Type: application/json
 }
 ```
 
+### Save Cell Changes Example
+
+1. Read `GET /api/views/:viewId/edit-context` with an owner/editor token. Use its `revision` as `baseRevision` and choose a cell listed in `cells`.
+2. Submit `POST /api/views/:viewId/cell-changes` with a fresh UUID `batchId`:
+
+```json
+{
+  "batchId": "00000000-0000-0000-0000-000000000000",
+  "baseRevision": "<64-character revision from edit-context>",
+  "changes": [{ "row": 1, "column": 0, "value": "Updated value" }]
+}
+```
+
+`row` and `column` are zero-based positions in the displayed grid, not spreadsheet row numbers. A batch accepts 1–100 distinct cells and at most 128 KB total; values are strings of up to 10,000 characters. Use the current edit context to determine editable cells and valid value types.
+
+3. Poll `GET /api/views/:viewId/cell-changes/:batchId`, respecting `retryAfterSeconds` while pending. A response accepting the batch does not mean Google has finished writing. Reuse the same batch ID and identical payload when retrying an uncertain submission; do not create a duplicate batch. On a revision conflict, reload the edit context and review changes before resubmitting.
+
 ## API Endpoints
 
 All endpoints below include the `/api` global prefix.
@@ -245,7 +324,6 @@ All endpoints below include the `/api` global prefix.
 | POST   | `/api/auth/forgot-password` | Send a password reset code                   | No            |
 | POST   | `/api/auth/reset-password`  | Reset password with a valid code             | No            |
 | POST   | `/api/auth/login`           | Login and receive a JWT access token         | No            |
-| GET    | `/api/auth/mail`            | Send a hard-coded test email                 | No            |
 
 ### Users
 
@@ -271,6 +349,17 @@ All endpoints below include the `/api` global prefix.
 
 `GET /api/data-sources` supports `page`, `limit`, `search`, and `status`.
 
+### Google Connections
+
+| Method | Endpoint | Description | Auth Required |
+| ------ | -------- | ----------- | ------------- |
+| GET | `/api/google-connections` | List the owner's active Google connections and setup status | Yes |
+| POST | `/api/google-connections/authorize` | Create a Google OAuth consent URL | Yes |
+| POST | `/api/google-connections/callback` | Complete the connection with `code` and `state` | Yes |
+| DELETE | `/api/google-connections/:id` | Disconnect an owned connection | Yes |
+
+Disconnecting marks the connection revoked in Sheet2Web. It prevents further use through the app but does not delete previously published snapshots or revoke Google's consent remotely. If a connection becomes invalid, reconnect Google and select an active connection for affected sources.
+
 ### Views
 
 | Method | Endpoint                   | Description                          | Auth Required |
@@ -283,10 +372,18 @@ All endpoints below include the `/api` global prefix.
 | POST   | `/api/views/:id/publish`   | Publish a view and create a snapshot | Yes           |
 | DELETE | `/api/views/:id`           | Soft-delete a view                   | Yes           |
 | GET    | `/api/v/:slug`             | Read a published view by slug        | No            |
+| GET    | `/api/v/:slug/embed`       | Read a public published view in embed mode | No; public views only |
+| POST   | `/api/v/:slug/presence`    | Renew or remove a viewer session | Optional; view access is checked |
 
 `GET /api/views/my` supports `page`, `limit`, `search`, `status`, and `accessMode`.
 
 `GET /api/v/:slug` supports optional `Authorization: Bearer <access_token>` and optional `?shareToken=<token>` for private published views.
+
+Both snapshot GET routes return an `ETag`; send `If-None-Match` to receive `304` without a response body when the representation is unchanged. Access is checked before returning a snapshot or `304`.
+
+Presence accepts `{ "sessionId": "<UUID>", "active": true }`; use `active: false` when leaving. It returns `viewerCount` and `syncPending`. Query parameters `shareToken` and `embed` are optional; `embed=1` enforces public embed access.
+
+Frontend URLs may use `refresh=10|30|60|120`, `bar=none`, and an allowed `theme` to control presentation. Backend sync frequency and edit permissions are controlled separately. The frontend's `/v/:slug/embed` page consumes the corresponding read-only API.
 
 ### View Permissions
 
@@ -294,7 +391,20 @@ All endpoints below include the `/api` global prefix.
 | ------ | ---------------------------------------------- | -------------------------- | ------------- |
 | POST   | `/api/views/:viewId/permissions`               | Grant view access by email | Yes           |
 | GET    | `/api/views/:viewId/permissions`               | List view permissions      | Yes           |
+| PATCH  | `/api/views/:viewId/permissions/:permissionId` | Change a role to `viewer` or `editor` | Yes |
 | DELETE | `/api/views/:viewId/permissions/:permissionId` | Remove a permission        | Yes           |
+
+Only the view owner manages permissions. Creation accepts `{ "email": "viewer@example.com", "role": "editor" }`; omitting `role` defaults to `viewer` for a new grant. Role updates accept `{ "role": "viewer" }` or `{ "role": "editor" }`. The recipient must already have a Sheet2Web account. Editor access is separate from Google file permissions: writes use the source owner's Google connection and require writing to be enabled.
+
+### Cell Changes
+
+| Method | Endpoint | Description | Auth Required |
+| ------ | -------- | ----------- | ------------- |
+| GET | `/api/views/:viewId/edit-context` | Read the current grid, revision, and editable-cell list | Yes, owner/editor |
+| POST | `/api/views/:viewId/cell-changes` | Persist a batch for writing to Google Sheets | Yes, owner/editor |
+| GET | `/api/views/:viewId/cell-changes/:batchId` | Read the submitting user's batch status | Yes |
+
+Editing requires a published view, an active OAuth-backed source, and `SHEET2WEB_WRITE_ENABLED=true`. Share-token access and public/embed access alone never grant edit rights. The backend validates the role, source, revision, and editable cells; hiding controls on the frontend is not the access check.
 
 ### Share Tokens
 
@@ -317,10 +427,9 @@ Share-token creation accepts optional `name` and `expiresAt`. The raw token appe
 
 ### Supporting Domain Modules
 
-The following modules currently provide entities, DTOs, and services for internal/domain use, but do not expose public CRUD controllers:
+The following modules provide entities, DTOs, and services for internal/domain use:
 
 - `audit-logs`
-- `cell-change-logs`
 - `source-sheets`
 - `source-tables`
 - `sync-histories`
@@ -347,11 +456,13 @@ Key feature modules under `src/modules/`:
 
 - `users`: user persistence, activation code handling, password reset, profile, and admin user management.
 - `data-sources`: Google Sheet data-source management, sheet listing, pagination, filtering, and preview.
-- `views`: view configuration, publishing, snapshots, auto-publishing, and public view lookup.
+- `google-connections`: OAuth authorization, encrypted refresh tokens, account connections, and disconnecting.
+- `views`: view configuration, layout snapshots, publishing, viewer presence, scheduled synchronization, and public/embed lookup.
 - `viewer`: viewer dashboard and explicitly shared published view listing.
-- `view-permissions`: user-level view access.
+- `view-permissions`: owner-managed viewer/editor access and backend edit capabilities.
+- `cell-change-logs`: edit-context and batch-status endpoints, durable cell-change records, and the write worker.
 - `share-tokens`: token-based view sharing.
-- `themes`, `source-sheets`, `source-tables`, `sync-histories`, `audit-logs`, `cell-change-logs`, `view-snapshots`: supporting domain modules without exposed CRUD controllers.
+- `themes`, `source-sheets`, `source-tables`, `sync-histories`, `audit-logs`, `view-snapshots`: internal entities, DTOs, and domain services.
 
 ## Scripts
 
@@ -370,25 +481,14 @@ Key feature modules under `src/modules/`:
 | `npm run test:debug`  | Run tests in debug mode                    |
 | `npm run test:e2e`    | Run e2e tests                              |
 
-## Future Updates
-
-- Add Excel file support as an additional data source, allowing users to import and manage data from `.xlsx` files besides Google Sheets.
-- Add refresh token support.
-- Expand role-based authorization beyond the current admin-only users endpoints.
-- Improve automated test coverage for auth, data-source sync, publishing, permissions, and share tokens.
-- Add Docker and Docker Compose for local PostgreSQL and app startup.
-- Add CI checks for linting, tests, and build.
-- Add write-back support from the web app to Google Sheets, enabling users to edit records in the web interface and sync those changes back to the source sheet.
-- Integrate the UI/API into existing tools, for example Google Sheets with Apps Script or Microsoft Teams.
-
 ## Notes
 
 - Protected routes require `Authorization: Bearer <access_token>`.
 - Public routes are marked with the custom `@Public()` decorator.
 - Role-protected routes use the custom `@Roles()` decorator and global `RolesGuard`.
 - `JWT_SECRET` must match between token signing and validation.
-- `GOOGLE_SHEETS_API_KEY` is required for data-source creation, sheet listing, preview, and view publishing.
-- The current Google Sheets integration uses an API key, so linked spreadsheets must be publicly readable.
+- `GOOGLE_SHEETS_API_KEY` is used for sources without a Google connection; those sheets must be publicly readable.
+- OAuth-connected sources support private sheets. Keep Client Secrets, refresh tokens, encryption keys, database credentials, and JWT secrets on the backend only.
 - TypeORM is configured with `synchronize: false`; database schema creation/migration must be handled outside the current runtime configuration.
 - `ValidationPipe` is enabled globally with `whitelist` and `forbidNonWhitelisted`.
 - Swagger UI is currently available at `/api/docs`.
